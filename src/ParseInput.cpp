@@ -185,7 +185,7 @@ bool ParseMainInputFile(CModel*& pModel,
     else if (!strcmp(s[0], ":GISPath"))                     { code = 402; }
     else if (!strcmp(s[0], ":PostprocessingSubsetNodes"))   { code = 403; }
     else if (!strcmp(s[0], ":WriteWSLRaster"))              { code = 404; }
-    else if (!strcmp(s[0], ":WriteVelocityRaster"))         { code = 405; }
+    // else if (!strcmp(s[0], ":WriteVelocityRaster"))         { code = 405; } // intentionally disabled for now
     else if (!strcmp(s[0], ":DontWriteDepthRaster"))        { code = 406; }
 
 

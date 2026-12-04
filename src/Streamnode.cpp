@@ -363,7 +363,7 @@ void CStreamnode::compute_basic_depth_properties_interpolation(double wsl, COpti
     ExitGracefully(
         ("Streamnode.cpp: compute_basic_depth_properties_interpolation: "
          "length_effective for " + std::to_string(nodeID) +
-         " was computed to be non-positive. Cannot attain leff_ratio.")
+         " was computed to be non-positive. This is indicative of instability in the model results, possibly due to poor inputs in the pre-processed depth tables.")
             .c_str(),
         exitcode::BAD_DATA);
   }

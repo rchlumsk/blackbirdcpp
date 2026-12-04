@@ -2214,16 +2214,20 @@ void CModel::compute_streamnode(CStreamnode *&sn, CStreamnode *&down_sn, std::ve
                   }
                   // optimization
 
-                  double initguess = sn->mm->min_elev + down_sn->mm->depth_critical;
+                  double initguess = sn->mm->min_elev + down_sn->mm->depth_critical; // initial guess based on downstream depth_critical
                   if (down_sn->mm->depth_critical <= 0) {
                     // if downstream critical depth is not available or <= 0, use downstream depth as initial guess instead
                     initguess = sn->mm->min_elev + down_sn->mm->depth;
+                  }
+                  // failsafe for initguess to ensure it is between the provided bounds
+                  if (initguess >= (sn->mm->min_elev + sn->depthdf->back()->depth) || initguess <= (sn->mm->min_elev+0.001)) {
+                      initguess = sn->mm->min_elev+0.001 +0.25*sn->depthdf->back()->depth;
                   }
 
                   double wsl_critical = brent_minimize(
                       sn->mm->min_elev+0.001,
                       sn->mm->min_elev + sn->depthdf->back()->depth, 
-                      initguess, // initial guess based on downstream depth_critical
+                      initguess, 
                       [&](double x) {
                         auto temp_sn = std::make_unique<CStreamnode>(*sn);
                         return temp_sn->get_total_energy(x, down_sn->mm, bbopt);
@@ -2325,16 +2329,20 @@ void CModel::compute_streamnode(CStreamnode *&sn, CStreamnode *&down_sn, std::ve
                   std::cout << "need to check crit depth" << std::endl;
                 }
 
-                double initguess = sn->mm->min_elev + down_sn->mm->depth_critical;
+                double initguess = sn->mm->min_elev + down_sn->mm->depth_critical; // initial guess based on downstream depth_critical
                   if (down_sn->mm->depth_critical <= 0) {
                     // if downstream critical depth is not available or <= 0, use downstream depth as initial guess instead
-                    initguess = sn->mm->min_elev + down_sn->mm->depth;
+                    initguess = sn->mm->min_elev + down_sn->mm->depth; // potential to exceed sn->mm->min_elev + sn->depthdf->back()->depth
+                  }
+                  // failsafe for initguess to ensure it is between the provided bounds
+                  if (initguess >= (sn->mm->min_elev + sn->depthdf->back()->depth) || initguess < (sn->mm->min_elev+0.001) ) {
+                    initguess = sn->mm->min_elev+0.001 +0.25*sn->depthdf->back()->depth; // quarter way point between bounds
                   }
 
                 double wsl_critical = brent_minimize(
                     sn->mm->min_elev+0.001, 
                     sn->mm->min_elev + sn->depthdf->back()->depth,
-                    initguess, // initial guess based on downstream depth_critical
+                    initguess, 
                     [&](double x) {
                       auto temp_sn = std::make_unique<CStreamnode>(*sn);
                       return temp_sn->get_total_energy(x, down_sn->mm, bbopt);
@@ -2944,7 +2952,7 @@ double CModel::solve_wsl_standard_step_brent(
     // Basic physical bounds
     const double bed_elev = sn_up->mm->min_elev;
     const double Hc       = wsl_critical;
-    const double Htab_max = bed_elev + sn_up->depthdf->back()->depth;
+    const double Htab_max = bed_elev + sn_up->depthdf->back()->depth*2.0; // double the depth table provided as upper bound
 
     // Start with a conservative search interval
     double L = bed_elev + 1e-3;  // set to bound from 0m+tol in case it is critical
