@@ -1121,13 +1121,17 @@ inline double brent_root2(double a, double b, const std::function<double(double)
     double b1 = b;
     double fa = f(a1);
     double fb = f(b1);
+    if (fa == 0.0) { return a1; }
+    if (fb == 0.0) { return b1; }
+    if ((fa > 0.0) == (fb > 0.0)) { return std::numeric_limits<double>::quiet_NaN(); } // not bracketed
+    const double xtol = tolerance;
 
     double c = a1;
     double fc = fa;
     double e = b1 - a1;
     double d = e;
 
-    while (true)
+    for (int iter = 0; iter < maxIter; ++iter)
     {
         if (fabs(fc) < fabs(fb))
         {
@@ -1139,7 +1143,7 @@ inline double brent_root2(double a, double b, const std::function<double(double)
             fc = fa;
         }
 
-        tolerance = 2.0 * t * fabs(b1) + t;
+        tolerance = 2.0 * t * fabs(b1) + 0.5 * xtol;
         m = 0.5 * (c - b1);
 
         if ((fabs(m) <= tolerance) || (fb == 0.0))

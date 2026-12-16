@@ -2044,6 +2044,11 @@ void CModel::compute_streamnode(CStreamnode *&sn, CStreamnode *&down_sn, std::ve
                         << std::to_string(sn->nodeID) << std::endl;
               }*/
 
+              // set what is considered a low depth threshold
+              double lowdepth = 0.1;
+              double highdepth = sn->depthdf->back()->depth * 0.95;
+              // double lowdepth = sn->depthdf->back()->depth * 0.5;
+
               // compute critical depth
               // // xxx to resolve - cannot seem to get the derivative version of critical_wsl_brent working in any way. Reverting to exhaustive search for now.
               // double wsl_critical = solve_critical_wsl_brent(sn, down_sn);
@@ -2053,7 +2058,6 @@ void CModel::compute_streamnode(CStreamnode *&sn, CStreamnode *&down_sn, std::ve
 
               // convert to depth
               double depth_critical = wsl_critical - sn->mm->min_elev;
-              sn->mm->depth_critical = depth_critical;
 
               // checks for critical depth ~= 0
               if (depth_critical < 0.01) {
@@ -2062,17 +2066,22 @@ void CModel::compute_streamnode(CStreamnode *&sn, CStreamnode *&down_sn, std::ve
                      bbopt->noisy_run);
               }
 
+              // set critial depth to 0.2 if depth_critical > max(depthdf$depth)
+              if (depth_critical > sn->depthdf->back()->depth) {
+                WriteWarning("Estimated critical depth at streamnode " + std::to_string(sn->nodeID) + " is " + std::to_string(depth_critical) + 
+                    ", which is exceedingly high. This may indicate instability in results or errors in the inputs. Setting depth to default low value of 0.2m.",
+                     bbopt->noisy_run);
+                depth_critical = 0.2;  
+                wsl_critical = sn->mm->min_elev + depth_critical;
+              }
+              sn->mm->depth_critical = depth_critical;
+
               // check for low depth cutoff, as roots do wonky things at very low flows and depths
               double wsl_estimated = solve_wsl_standard_step_brent(
                     sn,          // upstream node
                     down_sn,     // downstream node
                     wsl_critical // critical depth used to bound the solution space for the Brent method
                 );
-
-              // set what is considered a low depth threshold
-              double lowdepth = 0.1;
-              double highdepth = sn->depthdf->back()->depth * 0.95;
-              // double lowdepth = sn->depthdf->back()->depth * 0.5;
 
               // check if results jump to Hmax while previous result < low depth threshold, indicates stability
               if (wsl_estimated-sn->min_elev > highdepth  &&  down_sn->mm->depth < lowdepth) {
@@ -2234,8 +2243,7 @@ void CModel::compute_streamnode(CStreamnode *&sn, CStreamnode *&down_sn, std::ve
                       });
 
                   if (wsl_critical >= sn->mm->min_elev &&
-                      wsl_critical <=
-                          sn->depthdf->back()->depth) { // if optimization worked
+                      wsl_critical <= sn->mm->min_elev + sn->depthdf->back()->depth) { // if optimization worked
                     double depth_critical = wsl_critical - sn->mm->min_elev;
                     sn->mm->depth_critical = depth_critical;
                     sn->compute_profile_next(
@@ -2349,8 +2357,7 @@ void CModel::compute_streamnode(CStreamnode *&sn, CStreamnode *&down_sn, std::ve
                     });
 
                 if (wsl_critical >= sn->mm->min_elev &&
-                    wsl_critical <=
-                        sn->depthdf->back()->depth) { // if optimization worked
+                    wsl_critical <= sn->mm->min_elev + sn->depthdf->back()->depth) { // if optimization worked
                   double depth_critical = wsl_critical - sn->mm->min_elev;
                   sn->mm->depth_critical = depth_critical;
                   if (sn->mm->depth < sn->mm->depth_critical) {
@@ -2943,140 +2950,86 @@ double CModel::solve_wsl_standard_step_brent(
     double wsl_critical                // critical water surface level at upstream
 )
 {
-    // Residual wrapper: R(H) = energy_up(H) - energy_down_target
+    // Signed residual R(H) = H - [WSL_dn + hv_dn + hl(H) - hv(H)]
     auto residual = [&](double H) {
         auto temp_sn = std::make_unique<CStreamnode>(*sn_up);
         return temp_sn->get_wsl_residual(H, sn_down->mm, bbopt);
     };
 
-    // Basic physical bounds
-    const double bed_elev = sn_up->mm->min_elev;
-    const double Hc       = wsl_critical;
-    const double Htab_max = bed_elev + sn_up->depthdf->back()->depth*2.0; // double the depth table provided as upper bound
+    const auto&  df    = *sn_up->depthdf;
+    const double bed   = sn_up->mm->min_elev;
+    const double Hlo   = bed + 1e-3;
+    const double Htop  = bed + df.back()->depth;
+    const double Hc    = std::min(std::max(wsl_critical, Hlo), Htop);
+    const bool   super = (bbopt->regimetype == enum_rt_method::SUPERCRITICAL);
+    const std::string id = std::to_string(sn_up->nodeID);
 
-    // Start with a conservative search interval
-    double L = bed_elev + 1e-3;  // set to bound from 0m+tol in case it is critical
-    // double L = bed_elev + std::max(0.01, Hc);  // set to bound from 0m+tol in case it is critical
-    double U = Htab_max;
+    // R(H) behaves like specific energy: it is smallest near critical depth and rises on
+    // both sides, so [bed, table max] holds two roots (super- and subcritical) or none,
+    // and the residual has the SAME sign at both ends. Bracket on one side of Hc only.
+    double a = super ? Hlo : Hc;
+    double b = super ? Hc  : Htop;
+    const double fa = residual(a);
+    const double fb = residual(b);
+    bool bracketed = ((fa > 0.0) != (fb > 0.0));
 
-    // Sample residual at a few points to infer monotonicity
-    double fL = residual(L);
-    double fU = residual(U);
-
-    // If already bracketed, we’re happy
-    if (fL * fU < 0.0) {
-        return brent_root2(L, U, residual, 1e-8, 100);
-    }
-
-    // Try an interior point to detect trend
-    double M  = 0.5 * (L + U);
-    double fM = residual(M);
-
-    // Estimate monotonicity sign: +1 ~ increasing, -1 ~ decreasing, 0 ~ unknown
-    int mono_sign = 0;
-    {
-        // crude finite-difference style check
-        double d1 = fM - fL;
-        double d2 = fU - fM;
-
-        if (d1 > 0.0 && d2 > 0.0) {
-            mono_sign = +1; // increasing
-        } else if (d1 < 0.0 && d2 < 0.0) {
-            mono_sign = -1; // decreasing
-        } else {
-            mono_sign = 0;  // ambiguous; treat as unknown
+    // Ends not bracketed: walk the table rows away from Hc and take the first sign change
+    if (!bracketed) {
+        std::vector<double> H;
+        for (const auto* row : df) {
+            const double h = bed + row->depth;
+            if (h > a && h < b) { H.push_back(h); }
+        }
+        if (super) { std::reverse(H.begin(), H.end()); }  // supercritical: search downward from Hc
+        double hprev = super ? b : a;
+        double fprev = super ? fb : fa;
+        for (double h : H) {
+            const double fh = residual(h);
+            if ((fh > 0.0) != (fprev > 0.0)) {
+                a = std::min(hprev, h);
+                b = std::max(hprev, h);
+                bracketed = true;
+                break;
+            }
+            hprev = h;
+            fprev = fh;
         }
     }
 
-    // If still not bracketed, expand interval guided by monotonicity
-    const int    max_expand_iter = 25;
-    const double base_span       = U - L;
-    double       span            = base_span;
-
-    for (int i = 0; i < max_expand_iter && fL * fU > 0.0; ++i) {
-
-        // Expand depending on monotonicity:
-        // - If increasing (mono_sign > 0): root lies where residual crosses zero,
-        //   so we want to extend in the direction that might cross.
-        // - If decreasing (mono_sign < 0): same idea, but opposite direction.
-        // - If unknown: expand both sides symmetrically.
-
-        if (mono_sign > 0) {
-            // R increasing: if both positive, move L down; if both negative, move U up
-            if (fL > 0.0 && fU > 0.0) {
-                L = std::max(bed_elev + 1e-6, L - span);
-                fL = residual(L);
-            } else if (fL < 0.0 && fU < 0.0) {
-                // U = U + span;
-                U = std::min(U + span, Htab_max);
-                fU = residual(U);
-            } else {
-                // sign changed during expansion
-                break;
+    // Subcritical root lies above the preprocessed table
+    if (!bracketed && !super && fb < 0.0) {
+        if (bbopt->extrapolate_depth_table) {
+            const double step = df.back()->depth;
+            double lo = Htop;
+            for (int i = 1; i <= 4 && !bracketed; ++i) {
+                const double hi = Htop + i * step;
+                if (residual(hi) > 0.0) { a = lo; b = hi; bracketed = true; }
+                lo = hi;
             }
-        } else if (mono_sign < 0) {
-            // R decreasing: if both positive, move U up; if both negative, move L down
-            if (fL > 0.0 && fU > 0.0) {
-                // U = U + span;
-                U = std::min(U + span, Htab_max);
-                fU = residual(U);
-            } else if (fL < 0.0 && fU < 0.0) {
-                L = std::max(bed_elev + 1e-6, L - span);
-                fL = residual(L);
-            } else {
-                // sign changed during expansion
-                break;
-            }
-        } else {
-            // Unknown monotonicity: expand both sides
-            L = std::max(bed_elev + 1e-6, L - 0.5 * span);
-            // U = U + 0.5 * span;
-            // U = U + span;
-            U = std::min(U + span*0.5, Htab_max);
-            fL = residual(L);
-            fU = residual(U);
         }
-
-        // Increase span gradually to avoid tiny steps
-        span *= 1.5;
+        if (bracketed) {
+            WriteWarning("Standard step: solution at streamnode " + id +
+                         " is above the preprocessed table and was extrapolated; consider extending the table.",
+                         bbopt->noisy_run);
+        } else {
+            WriteWarning("Standard step: solution at streamnode " + id +
+                         " is above the preprocessed table; returning table maximum. Extend the table.",
+                         bbopt->noisy_run);
+            return Htop;
+        }
     }
 
-    // Final check: do we have a valid bracket?
-    if (fL * fU < 0.0) {
-        return brent_root2(L, U, residual, 1e-8, 100);
+    if (bracketed) {
+        const double H = brent_root2(a, b, residual, 1e-6, 100);
+        if (!std::isnan(H)) { return H; }
     }
 
-    // No bracket found: hydraulically inconsistent or outside table.
-    WriteWarning("WSL residual cannot be bracketed; falling back to critical or last valid depth",
+    // No root on the regime side of critical: the energy equation has no solution here,
+    // so default to critical depth (as HEC-RAS does)
+    WriteWarning("Standard step: no " + std::string(super ? "supercritical" : "subcritical") +
+                 " solution at streamnode " + id + "; defaulting to critical depth.",
                  bbopt->noisy_run);
-
-    // Fallback strategy:
-    // 1) If residual at critical is small, accept critical.
-    // 2) Otherwise, pick the point with smallest |R| in [L, M, U].
-    double best_H  = Hc;
-    double best_R  = std::fabs(residual(Hc));
-    auto   update_best = [&](double H, double R) {
-        double aR = std::fabs(R);
-        if (aR < best_R) {
-            best_R = aR;
-            best_H = H;
-        }
-    };
-
-    update_best(L, fL);
-    update_best(M, fM);
-    update_best(U, fU);
-
-    if (best_H < bed_elev + 1e-6) {
-      best_H = Hc;
-      std::string msg =
-        "WSL solver returned a depth below bed for streamnode " +
-        std::to_string(sn_up->nodeID) +
-        "; using critical depth instead";
-      WriteWarning(msg.c_str(), bbopt->noisy_run);
-    }
-
-    return best_H;
+    return Hc;
 }
 
 //////////////////////////////////////////////////////////////////
