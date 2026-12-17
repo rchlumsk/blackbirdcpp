@@ -51,7 +51,8 @@ public:
   CStreamnode &operator=(const CStreamnode &other);
 
   // Functions
-  double compute_normal_depth(double flow, double slope, double init_wsl, COptions *bbopt);           // compute wsl based on parameters and streamnode member variables
+  double compute_normal_depth_old(double flow, double slope, double init_wsl, COptions *bbopt);       // compute wsl based on parameters and streamnode member variables (superseded)
+  double compute_normal_depth(double flow, double slope, double init_wsl, COptions *bbopt);           // compute wsl based on parameters and streamnode member variables (using Brent)
   void compute_basic_depth_properties_interpolation(double wsl, COptions*& bbopt);                    // compute basic depth properties with interpolation
   void compute_profile(double flow, double wsl, COptions *bbopt);                                     // compute profile for streamnode
   void compute_profile_next(double flow, double wsl, hydraulic_output *down_mm, COptions *bbopt);     // compute profile for next streamnode

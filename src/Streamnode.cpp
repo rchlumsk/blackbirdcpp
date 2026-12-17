@@ -127,7 +127,7 @@ CStreamnode &CStreamnode::operator=(const CStreamnode &other) {
 /// \param *&bbopt [in] Global model options information
 /// \return wsl value computed
 //
-double CStreamnode::compute_normal_depth(double flow, double slope, double init_wsl, COptions *bbopt) {
+double CStreamnode::compute_normal_depth_old(double flow, double slope, double init_wsl, COptions *bbopt) {
   CStreamnode dupe = *this;
   if (init_wsl == -99) {
     init_wsl = dupe.mm->min_elev + 1;
@@ -218,7 +218,108 @@ double CStreamnode::compute_normal_depth(double flow, double slope, double init_
   return dupe.mm->wsl;
 }
 
+//////////////////////////////////////////////////////////////////
+/// \brief Compute wsl based on parameters and streamnode member variables using Brent algorithm
+///
+/// \param flow [in] flow to be used in computations
+/// \param slope [in] slope to be used in computations
+/// \param init_wsl [in] initial water surface level to be used in computations
+/// \param *&bbopt [in] Global model options information
+/// \return wsl value computed
+//
+double CStreamnode::compute_normal_depth(double flow, double slope, double init_wsl, COptions *bbopt) {
+  // init_wsl is no longer needed (the bracket comes from the depth table); kept so callers don't change
+  (void)init_wsl;
 
+  static constexpr double FLOW_TOL  = 1e-6;  // xxx to do make global
+  static constexpr double MIN_SLOPE = 1e-5;  // floor for flat or adverse slopes, where Manning has no solution
+
+  const double bed = mm->min_elev;
+
+  if (flow < FLOW_TOL || (bbopt->skip_headwater && mm->upnodeID1 == -1)) {
+    return bed;  // for zero flow, return the min elev
+  }
+
+  if (!(slope >= MIN_SLOPE)) {  // also catches NaN
+    WriteWarning("Streamnode.cpp: compute_normal_depth: slope " + std::to_string(slope) +
+                 " at streamnode " + std::to_string(nodeID) + " is not positive; using " +
+                 std::to_string(MIN_SLOPE) + " for the normal depth calculation.",
+                 bbopt->noisy_run);
+    slope = MIN_SLOPE;
+  }
+  const double sqrtS = std::sqrt(slope);
+
+  // Options fall back to sensible values if they were not set in the input file
+  const double tol   = (bbopt->tolerance_nd > 0) ? bbopt->tolerance_nd : 1e-4;               // metres
+  const int    maxit = (bbopt->iteration_limit_nd > 0) ? (int)bbopt->iteration_limit_nd + 1 : 100;
+
+  // Residual: Manning capacity minus target flow. K(H) rises with depth, so R(H) goes from
+  // about -Q at the bed to positive above normal depth: one sign change, ideal for Brent.
+  CStreamnode dupe = *this;
+  auto residual = [&](double H) {
+    dupe.compute_profile(flow, H, bbopt);
+    return dupe.mm->k_total * sqrtS - flow;
+  };
+
+  const auto&  df   = *depthdf;
+  const double Hlo  = bed + std::max(df.front()->depth, 1e-4);
+  const double Htop = bed + df.back()->depth;
+
+  // Walk up the table rows to the first sign change. This gives a tight bracket and, if
+  // conveyance dips where the overbanks first wet, picks the lowest normal depth.
+  double a = Hlo, fa = residual(a);
+  if (fa >= 0.0) { return a; }  // capacity already exceeds Q at the shallowest table depth
+  bool bracketed = false;
+  double b = Htop;
+  for (const auto* row : df) {
+    const double h = bed + row->depth;
+    if (h <= a) { continue; }
+    const double fh = residual(h);
+    if (fh > 0.0) { b = h; bracketed = true; break; }
+    a = h; fa = fh;
+  }
+
+  // Normal depth is above the table: extend upward if allowed, otherwise say so
+  if (!bracketed) {
+    if (bbopt->extrapolate_depth_table) {
+      const double step = df.back()->depth;
+      for (int i = 1; i <= 4 && !bracketed; ++i) {
+        const double hi = Htop + i * step;
+        if (residual(hi) > 0.0) { b = hi; bracketed = true; }
+        else                    { a = hi; }
+      }
+    }
+    if (bracketed) {
+      WriteWarning("Streamnode.cpp: compute_normal_depth: normal depth at streamnode " +
+                   std::to_string(nodeID) + " is above the preprocessed table and was extrapolated; "
+                   "consider extending the table.", bbopt->noisy_run);
+    } else {
+      WriteWarning("Streamnode.cpp: compute_normal_depth: normal depth at streamnode " +
+                   std::to_string(nodeID) + " is above the preprocessed table; returning the "
+                   "table maximum. Extend the table.", bbopt->noisy_run);
+      return Htop;
+    }
+  }
+
+  const double H = brent_root2(a, b, residual, tol, maxit);
+  if (std::isnan(H)) {  // cannot happen with a valid bracket, but never return NaN
+    WriteWarning("Streamnode.cpp: compute_normal_depth: Brent solve failed at streamnode " +
+                 std::to_string(nodeID) + "; returning bracket midpoint.", bbopt->noisy_run);
+    return 0.5 * (a + b);
+  }
+  if (!bbopt->silent_run) {
+    std::cout << "Normal depth estimated successfully." << std::endl;
+  }
+  return H;
+}
+
+
+//////////////////////////////////////////////////////////////////
+/// \brief Zeros out values in the hydraulic output structure
+/// used when a near-zero depth or flow is encountered
+///
+/// \param mm [in] hydraulic output table to zero
+//
 void zero_hydraulic_output(hydraulic_output *mm)
 {
     if (mm == NULL)
