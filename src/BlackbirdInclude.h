@@ -763,8 +763,71 @@ inline std::vector<T> hyd_out_collect(T hydraulic_output::* f, std::vector<hydra
 
 ///////////////////////////////////////////////////////////////////
 /// \brief returns extrapolated value for the f column of hydraulic_output based on the last 2 rows of depthdf and new wsl value
+/// Uses relationship of K ~ depth^(5/3) for lower depths to approximate down to a depth of zero, avoiding negative values
 /// \return extrapolated value for the f column of hydraulic_output based on the last 2 rows of depthdf and new wsl value
 //
+inline double extrapolate(double new_wsl, double hydraulic_output::* f, std::vector<hydraulic_output*> const& v) {
+  ExitGracefullyIf(v.size() < 2,
+                   "BlackbirdInclude.h: extrapolate: depthdf needs at least 2 rows",
+                   exitcode::RUNTIME_ERR);
+
+  // Columns that grow with flow depth. Everything else (alpha, Manning's n, effective length,
+  // the alpha_* and nc_* columns) is a ratio or a weighting: hold it at the nearest row
+  // instead of projecting it, so it cannot go negative or run away.
+  const bool is_conveyance =
+      f == &hydraulic_output::k_total || f == &hydraulic_output::k_total_areaconv ||
+      f == &hydraulic_output::k_total_disconv || f == &hydraulic_output::k_total_roughconv;
+  const bool grows_with_depth = is_conveyance ||
+      f == &hydraulic_output::area || f == &hydraulic_output::hradius ||
+      f == &hydraulic_output::wet_perimeter || f == &hydraulic_output::top_width ||
+      f == &hydraulic_output::hyd_depth;
+
+  // ---- Below the table: work from the FIRST row down to the bed (never project the top rows down)
+  if (new_wsl < v.front()->wsl) {
+    const double y1 = v.front()->*f;
+    if (y1 == PLACEHOLDER) { return PLACEHOLDER; }
+    if (!grows_with_depth) { return y1; }
+    const double bed = v.front()->min_elev;
+    const double d1  = v.front()->wsl - bed;
+    if (d1 <= 0.0) { return y1; }
+    const double r = std::max(new_wsl - bed, 0.0) / d1;  // 0 at the bed, 1 at the first row
+    if (is_conveyance) { return y1 * std::pow(r, 5.0 / 3.0); }  // K ~ depth^(5/3) in a shallow, wide section
+    if (f == &hydraulic_output::wet_perimeter || f == &hydraulic_output::top_width) { return y1; }  // ~ bed width
+    return y1 * r;  // area, hradius and hydraulic depth go to zero at the bed
+  }
+
+  // ---- Above the table: project from the LAST two rows
+  const hydraulic_output* r1 = v[v.size() - 2];
+  const hydraulic_output* r2 = v[v.size() - 1];
+  const double x1 = r1->wsl, x2 = r2->wsl;
+  const double y1 = r1->*f, y2 = r2->*f;
+  if (x2 == PLACEHOLDER || x1 == PLACEHOLDER || y2 == PLACEHOLDER || y1 == PLACEHOLDER) {
+    return PLACEHOLDER;
+  }
+  if (!grows_with_depth) { return y2; }  // hold alpha, n and lengths at the last row
+
+  auto project = [&](double hydraulic_output::* g) {
+    return (r2->*g) + ((r2->*g) - (r1->*g)) / (x2 - x1) * (new_wsl - x2);
+  };
+  if (is_conveyance) {
+    // Manning with n held: K = A R^(2/3) / n, so scale the last row's K by the projected A and R.
+    // A straight line underestimates K, which grows roughly like depth^(5/3).
+    const double A2 = r2->area, R2 = r2->hradius;
+    const double A = project(&hydraulic_output::area), R = project(&hydraulic_output::hradius);
+    if (A2 > 0.0 && R2 > 0.0 && A > 0.0 && R > 0.0) {
+      return y2 * (A / A2) * std::pow(R / R2, 2.0 / 3.0);
+    }
+  }
+  return std::max(project(f), 0.0);
+}
+
+
+// superseded version
+///////////////////////////////////////////////////////////////////
+/// \brief returns extrapolated value for the f column of hydraulic_output based on the last 2 rows of depthdf and new wsl value
+/// \return extrapolated value for the f column of hydraulic_output based on the last 2 rows of depthdf and new wsl value
+//
+/*
 inline double extrapolate(double new_wsl, double hydraulic_output::* f, std::vector<hydraulic_output*> const& v) {
   double x2 = v[v.size() - 1]->wsl;
   double x1 = v[v.size() - 2]->wsl;
@@ -776,6 +839,7 @@ inline double extrapolate(double new_wsl, double hydraulic_output::* f, std::vec
   double slope = (y2 - y1) / (x2 - x1);
   return y2 + slope * (new_wsl - x2);
 }
+*/
 
 ///////////////////////////////////////////////////////////////////
 /// \brief returns interpolated value for the f column of hydraulic_output based on the closest 2 rows of depthdf and new wsl value

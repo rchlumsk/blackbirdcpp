@@ -452,6 +452,18 @@ void CStreamnode::compute_basic_depth_properties_interpolation(double wsl, COpti
     mm->nc_wavgconv = interpolate(wsl, &hydraulic_output::nc_wavgconv, *depthdf);
     mm->nc_invmanning = interpolate(wsl, &hydraulic_output::nc_invmanning, *depthdf);
   }
+
+  // check for placeholder values and exit to avoids unstable results
+  // interpolate()/extrapolate() return PLACEHOLDER (-222222) if a table cell is missing;
+  // without this check that value is used as a real conveyance or area
+  ExitGracefullyIf(mm->k_total == PLACEHOLDER || mm->area == PLACEHOLDER ||
+                   mm->alpha == PLACEHOLDER || mm->hradius == PLACEHOLDER ||
+                   mm->length_effective == PLACEHOLDER,
+                   ("Streamnode.cpp: compute_basic_depth_properties_interpolation: missing values "
+                    "(placeholders) in :PreprocHydTable for streamnode " + std::to_string(nodeID) +
+                    " near wsl " + std::to_string(wsl) + ". Check the preprocessed table.").c_str(),
+                   exitcode::BAD_DATA);
+
   if (mm->length_effective == 0) {
     ExitGracefully(
         ("Streamnode.cpp: compute_basic_depth_properties_interpolation: "
@@ -559,6 +571,12 @@ void CStreamnode::compute_basic_depth_properties_interpolation(double wsl, COpti
 void CStreamnode::compute_profile(double flow, double wsl, COptions *bbopt) {
   mm->flow = flow;
   mm->wsl = wsl;
+
+  if (bbopt->tolerance_nd == PLACEHOLDER || bbopt->tolerance_nd <= 0) {
+    WriteWarning("Streamnode.cpp: compute_profile: bbopt->tolerance_nd must be a positive value. Setting to default 1e-4.",
+                   bbopt->noisy_run);
+    bbopt->tolerance_nd = 1e-4;
+  }
   
   if (mm->flow <= bbopt->tolerance_nd) {
     WriteWarning("In computing hydraulic profile, flow is found to be zero or "
@@ -607,22 +625,34 @@ void CStreamnode::compute_profile_next(double flow, double wsl, hydraulic_output
     mm->sf *= std::pow(mm->length_effective / reach_length, 2.0); // xxx review connection to lengtheff_adjusted
   }
 
+  // At a junction the downstream node carries the combined flow of both branches. Friction
+  // slope scales with Q^2, so rescale the downstream node's values to this branch's flow;
+  // otherwise the other branch's flow inflates this branch's friction loss.
+  double sf_dn = down_mm->sf;
+  double q_dn  = down_mm->flow;
+  if (down_mm->upnodeID2 != -1 && mm->flow != PLACEHOLDER && down_mm->flow != PLACEHOLDER &&
+      down_mm->flow > 0.0) {
+    const double ratio = mm->flow / down_mm->flow;
+    sf_dn *= ratio * ratio;
+    q_dn   = mm->flow;
+  }
+
   if (bbopt->friction_slope_method == enum_fs_method::AVERAGE_CONVEYANCE) {
     if (mm->flow == PLACEHOLDER || down_mm->flow == PLACEHOLDER ||
         mm->k_total == PLACEHOLDER || down_mm->k_total == PLACEHOLDER) {
-      mm->sf_avg = (mm->sf + down_mm->sf) / 2.;
+      mm->sf_avg = (mm->sf + sf_dn) / 2.;
     } else {
-      mm->sf_avg = std::pow((mm->flow + down_mm->flow) / (mm->k_total + down_mm->k_total), 2.0);
+      mm->sf_avg = std::pow((mm->flow + q_dn) / (mm->k_total + down_mm->k_total), 2.0);
     }
   } else if (bbopt->friction_slope_method == enum_fs_method::AVERAGE_FRICTION) {
-    mm->sf_avg = (mm->sf + down_mm->sf) / 2.;
+    mm->sf_avg = (mm->sf + sf_dn) / 2.;
   } else if (bbopt->friction_slope_method == enum_fs_method::GEOMETRIC_FRICTION) {
-    mm->sf_avg = std::sqrt(mm->sf * down_mm->sf);
+    mm->sf_avg = std::sqrt(mm->sf * sf_dn);
   } else if (bbopt->friction_slope_method == enum_fs_method::HARMONIC_FRICTION) {
-    mm->sf_avg = 2. * mm->sf * down_mm->sf / (mm->sf + down_mm->sf);
+    mm->sf_avg = (mm->sf + sf_dn) > 0. ? 2. * mm->sf * sf_dn / (mm->sf + sf_dn) : 0.;  // avoid 0/0
   } else if (bbopt->friction_slope_method == enum_fs_method::REACH_FRICTION) {
     if (bbopt->regimetype == enum_rt_method::SUBCRITICAL) {
-      mm->sf_avg = down_mm->sf;
+      mm->sf_avg = sf_dn;
     } else {
       mm->sf_avg = mm->sf;
     }

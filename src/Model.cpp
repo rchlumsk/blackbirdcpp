@@ -1914,6 +1914,18 @@ void CModel::compute_streamnode(CStreamnode *&sn, CStreamnode *&down_sn, std::ve
 
   static constexpr double FLOW_TOL = 1e-6;
 
+  // check tolerances and set to defaults if set to placeholder
+  if (bbopt->tolerance_nd == PLACEHOLDER || bbopt->tolerance_nd <= 0) {
+    WriteWarning("Streamnode.cpp: compute_profile: bbopt->tolerance_nd must be a positive value. Setting to default 1e-4.",
+                   bbopt->noisy_run);
+    bbopt->tolerance_nd = 1e-4;
+  }
+    if (bbopt->tolerance_cp == PLACEHOLDER || bbopt->tolerance_cp <= 0) {
+    WriteWarning("Streamnode.cpp: compute_profile: bbopt->tolerance_cp must be a positive value. Setting to default 1e-4.",
+                   bbopt->noisy_run);
+    bbopt->tolerance_cp = 1e-4;
+  }
+
   // Initialize values
   int ind = get_index_by_id(sn->nodeID);
   sn->mm->nodeID = sn->nodeID;
@@ -2748,10 +2760,84 @@ double CModel::solve_critical_wsl_brent_analytical(
 //////////////////////////////////////////////////////////////////
 /// \brief Solver for critical depth using iterative exhaustive search
 /// \note used in the compute_streamnode for BRENT method
+/// Setup to refine the search with brent_minimize
 /// \param sn_up [in] streamnode for which to compute hydraulic profile
 /// \param sn_down [in] streamnode one node downstream of sn
 /// \output wsl_critical [out] estimated water surface level at sn_up that satisfies energy balance with sn_down
 //
+double CModel::solve_critical_wsl_exhaustive(
+    const CStreamnode* sn_up,
+    const CStreamnode* sn_down
+)
+{
+    const double bed = sn_up->mm->min_elev;
+    const double Q   = sn_up->mm->flow;
+
+    const auto& df = *sn_up->depthdf;   // preprocessed depth table
+    if (df.empty())
+        return bed + 0.1;
+
+    // ---------------------------------------------------------
+    // Specific energy function E(depth)
+    // ---------------------------------------------------------
+    auto E = [&](double depth)
+    {
+        if (depth <= 0.0)
+            return std::numeric_limits<double>::infinity();
+
+        double A     = sn_up->get_area(depth);
+        double alpha = sn_up->get_alpha(depth);
+        double v  = Q / A;
+        double ke = alpha * v * v / (2.0 * GRAVITY);
+        return depth + ke;   // E = y + alpha v^2 / (2g)
+    };
+
+    // ---------------------------------------------------------
+    // Step 1: lowest specific energy over ALL table rows.
+    // Stopping at the first rise can lock onto a false dip where
+    // alpha jumps as the overbanks first get wet.
+    // ---------------------------------------------------------
+    size_t imin = 0;
+    double best_E = E(df[0]->depth);
+    for (size_t i = 1; i < df.size(); ++i)
+    {
+        const double Ei = E(df[i]->depth);
+        if (Ei < best_E)
+        {
+            best_E = Ei;
+            imin   = i;
+        }
+    }
+    double best_depth = df[imin]->depth;
+
+    // ---------------------------------------------------------
+    // Step 2: refine between the neighbouring rows with Brent's
+    // minimiser (replaces the fixed +/-20 cm, 1 cm search)
+    // ---------------------------------------------------------
+    const double lo = (imin > 0)             ? df[imin - 1]->depth : df[0]->depth;
+    const double hi = (imin + 1 < df.size()) ? df[imin + 1]->depth : df[imin]->depth;
+    if (hi > lo)
+    {
+        const double d = brent_minimize(lo, hi, best_depth, E, 1e-5, 200);
+        if (E(d) < best_E)
+        {
+            best_E     = E(d);
+            best_depth = d;
+        }
+    }
+
+    // ---------------------------------------------------------
+    // Final critical depth -> convert to WSL
+    // ---------------------------------------------------------
+    double depth_critical = std::max(best_depth, 0.03); // prevent zero critical depth
+    double wsl_critical   = bed + depth_critical;
+
+    return wsl_critical;
+}
+
+
+// superseded method
+/*
 double CModel::solve_critical_wsl_exhaustive(
     const CStreamnode* sn_up,
     const CStreamnode* sn_down
@@ -2828,6 +2914,7 @@ double CModel::solve_critical_wsl_exhaustive(
 
     return wsl_critical;
 }
+*/
 
 //////////////////////////////////////////////////////////////////
 /// \brief Linearly interpolates to get the cross-sectional area at a given
@@ -3146,7 +3233,7 @@ void CModel::generate_spp_depths(int flow_ind) {
       if (pSN->upnodeID1 == -1) { // headwater
         // assign/reset variables for a headwater node
         head_ind = j;
-        head_elev = feat->GetFieldAsInteger(spp.get_index_by_fieldname("elev"));
+        head_elev = feat->GetFieldAsDouble(spp.get_index_by_fieldname("elev"));
         seqelev_divs = 0.0;
         int temp_sid =
             spp.features[j + seqelev_divs + 1]->GetFieldAsInteger(
@@ -3158,7 +3245,7 @@ void CModel::generate_spp_depths(int flow_ind) {
               spp.get_index_by_fieldname("cpointid"));
         }
         tail_ind = j + seqelev_divs;
-        tail_elev = spp.features[tail_ind]->GetFieldAsInteger(
+        tail_elev = spp.features[tail_ind]->GetFieldAsDouble(
             spp.get_index_by_fieldname("elev"));
 
         L1 = PLACEHOLDER;
@@ -3181,7 +3268,7 @@ void CModel::generate_spp_depths(int flow_ind) {
         // assign/reset variables for a non headwater, non junction node
         chainage_map.clear();
         head_ind = j;
-        head_elev = feat->GetFieldAsInteger(spp.get_index_by_fieldname("elev"));
+        head_elev = feat->GetFieldAsDouble(spp.get_index_by_fieldname("elev"));
         seqelev_divs = 0.0;
         std::vector<int> hids;
         hids.push_back(feat->GetFieldAsInteger(spp.get_index_by_fieldname("hpointid")));
@@ -3201,13 +3288,13 @@ void CModel::generate_spp_depths(int flow_ind) {
               spp.get_index_by_fieldname("cpointid"));
         }
         tail_ind = j + seqelev_divs;
-        tail_elev = spp.features[tail_ind]->GetFieldAsInteger(
+        tail_elev = spp.features[tail_ind]->GetFieldAsDouble(
             spp.get_index_by_fieldname("elev"));
 
         // get descending order placement for each hid in the catchment
         std::sort(hids.begin(), hids.end(), std::greater<int>());
         for (int k = 0; k < hids.size(); k++) {
-          chainage_map[hids[flow_ind]] = flow_ind;
+          chainage_map[hids[k]] = flow_ind;
         }
 
         L1 = PLACEHOLDER;
@@ -3218,7 +3305,7 @@ void CModel::generate_spp_depths(int flow_ind) {
 
     if (pSN->upnodeID1 == -1) { // headwater node
       // headwater node, nothing to interpolate on one side of node
-      double temp_elev = feat->GetFieldAsInteger(spp.get_index_by_fieldname("elev"));
+      double temp_elev = feat->GetFieldAsDouble(spp.get_index_by_fieldname("elev"));
 
       // correct depths based on elevation at nodes in the same streamnode/catchment
       ExitGracefullyIf(seqelev_divs == 0,
@@ -3254,6 +3341,27 @@ void CModel::generate_spp_depths(int flow_ind) {
               ? PLACEHOLDER
               : (ho_depth * L1 + depth2 * L2 + depth3 * L3) / (L1 + L2 + L3);
 
+      /// xxx to do - consider averaging water levels instead of depths to make it more realistic (?)
+            // Average WATER LEVELS, not depths: the three nodes have different bed elevations.
+      // Dry nodes are left out, since their "water level" is just their bed.
+      /* const hydraulic_output *hos[3] = {
+          (*hyd_result)[get_hyd_res_index(flow_ind, sid)],
+          (*hyd_result)[get_hyd_res_index(flow_ind, pSN->upnodeID1)],
+          (*hyd_result)[get_hyd_res_index(flow_ind, pSN->upnodeID2)]};
+      const double Ls[3] = {L1, L2, L3};
+      double wsl_sum = 0.0, len_sum = 0.0;
+      for (int q = 0; q < 3; q++) {
+        if (hos[q]->depth > 0.0) {
+          wsl_sum += hos[q]->wsl * Ls[q];
+          len_sum += Ls[q];
+        }
+      }
+      double depth_junction =
+          L1 + L2 + L3 == 0
+              ? PLACEHOLDER
+              : (len_sum > 0.0 ? std::max(wsl_sum / len_sum - hos[0]->min_elev, 0.0) : 0.0);
+      */
+
       // append interpolated depth to spp_depths
       if (depth_junction != PLACEHOLDER) {
         spp_depths.push_back(depth_junction); // for now. rob to look at R logic
@@ -3268,7 +3376,7 @@ void CModel::generate_spp_depths(int flow_ind) {
 
     } else { // neither headwater nor junction node
       double temp_depth = PLACEHOLDER;
-      double temp_elev = feat->GetFieldAsInteger(spp.get_index_by_fieldname("elev"));
+      double temp_elev = feat->GetFieldAsDouble(spp.get_index_by_fieldname("elev"));
       double depth3 = (*hyd_result)[get_hyd_res_index(flow_ind, pSN->upnodeID1)]->depth;
 
       if (seqelev_divs == 1) {
@@ -3380,8 +3488,13 @@ void CModel::generate_dhand_vals(int flow_ind, bool is_interp) {
             double d1 = dhand_depth_seq[bounds.first];
             double d2 = dhand_depth_seq[bounds.second];
 
-            curr_dhand_val = r1 * ((d1 - curr_depth) / (d1 - d2)) +
-                             r2 * ((curr_depth - d2) / (d1 - d2));
+            // old block - was swapping depths in the wrong way
+            // curr_dhand_val = r1 * ((d1 - curr_depth) / (d1 - d2)) +
+            //                 r2 * ((curr_depth - d2) / (d1 - d2));
+
+            curr_dhand_val = r1 * ((curr_depth - d2) / (d1 - d2)) +
+                r2 * ((d1 - curr_depth) / (d1 - d2));
+
             if (is_interp) {
               if (std::isnan(dhandid[bounds.first]->data[j]) || dhandid[bounds.first]->data[j] == dhandid[bounds.first]->na_val ||
                   std::isnan(dhandid[bounds.second]->data[j]) || dhandid[bounds.second]->data[j] == dhandid[bounds.second]->na_val) {
