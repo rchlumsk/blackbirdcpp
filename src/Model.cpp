@@ -280,6 +280,80 @@ void CModel::create_raven_profiles() {
 }
 
 //////////////////////////////////////////////////////////////////
+/// \brief Flags streamnodes whose preprocessed conveyance is far below that of their
+/// neighbours on the same reach, at the same water surface elevation
+///
+/// \note A node that stays below K_RATIO_MIN at every level checked is a "slot": a
+/// section much narrower than the river, usually because its catchment does not span
+/// the channel. Slots force high velocities and can choke the standard step solution.
+/// Neighbours on another reach (across a junction) are left out, since they carry a
+/// different flow. Writes one warning per flagged node.
+//
+void CModel::check_conveyance_constrictions() const {
+  static constexpr double K_RATIO_MIN = 0.25;               // flag below this at every level
+  static constexpr double LEVELS[3]   = {0.25, 0.50, 0.75};  // fractions of the node's table depth
+
+  // conveyance of a node at water surface elevation z, interpolated from its table
+  auto k_at = [](const CStreamnode* node, double z) {
+    const auto& df = *node->depthdf;
+    const double d = z - node->min_elev;
+    if (df.empty() || d <= df.front()->depth) { return 0.0; }
+    if (d >= df.back()->depth) { return df.back()->k_total; }
+    for (size_t i = 1; i < df.size(); ++i) {
+      if (d <= df[i]->depth) {
+        const double t = (d - df[i - 1]->depth) / (df[i]->depth - df[i - 1]->depth);
+        return df[i - 1]->k_total + t * (df[i]->k_total - df[i - 1]->k_total);
+      }
+    }
+    return df.back()->k_total;
+  };
+
+  int nflagged = 0;
+  for (const CStreamnode* sn : *bbsn) {
+    if (!sn->depthdf || sn->depthdf->empty()) { continue; }
+
+    std::vector<const CStreamnode*> nbs;
+    std::string nb_ids;
+    for (int id : {sn->downnodeID, sn->upnodeID1, sn->upnodeID2}) {
+      if (id == -1) { continue; }
+      const CStreamnode* nb = get_streamnode_by_id(id);
+      if (nb && nb->reachID == sn->reachID && nb->depthdf && !nb->depthdf->empty()) {
+        nbs.push_back(nb);
+        nb_ids += (nb_ids.empty() ? "" : ", ") + std::to_string(id);
+      }
+    }
+    if (nbs.empty()) { continue; }
+
+    const double dmax = sn->depthdf->back()->depth;
+    double worst = 0.0;  // largest ratio over the levels: a slot is low at every level
+    for (double f : LEVELS) {
+      const double z = sn->min_elev + f * dmax;
+      std::vector<double> knb;
+      for (const CStreamnode* nb : nbs) { knb.push_back(k_at(nb, z)); }
+      std::sort(knb.begin(), knb.end());
+      const size_t m = knb.size();
+      const double med = (m % 2 == 1) ? knb[m / 2] : 0.5 * (knb[m / 2 - 1] + knb[m / 2]);
+      worst = std::max(worst, med > 0.0 ? k_at(sn, z) / med : 1.0);
+    }
+
+    if (worst < K_RATIO_MIN) {
+      ++nflagged;
+      WriteWarning("Streamnode " + std::to_string(sn->nodeID) + ": conveyance is at most " +
+                   std::to_string((int)std::round(100.0 * worst)) + "% of its same-reach neighbours' (" +
+                   nb_ids + ") at the same water level, from 25% to 75% of the table depth. "
+                   "Its catchment may not span the channel; check the catchment boundary.",
+                   bbopt->noisy_run);
+    }
+  }
+  if (nflagged > 0) {
+    WriteWarning("Model.cpp: check_conveyance_constrictions: " + std::to_string(nflagged) +
+                 " streamnode(s) are much narrower than their neighbours (see warnings above). "
+                 "Expect high velocities and possible choking at these nodes.",
+                 bbopt->noisy_run);
+  }
+}
+
+//////////////////////////////////////////////////////////////////
 /// \brief Computes the hydraulic profile for the model
 //
 void CModel::hyd_compute_profile() {
@@ -291,6 +365,9 @@ void CModel::hyd_compute_profile() {
   ExitGracefullyIf(bbopt->dx <= 0,
                    "Model.cpp: hyd_compute_profile(): dx must be greater than 0",
                    BAD_DATA);
+
+  // geometry check: flag streamnodes much narrower than their neighbours before solving
+  check_conveyance_constrictions();
 
   // special case for SET_ALL_DEPTHS boundary condition, in which the depths are specified and solver is not used
   if ((*bbbc)[0]->bctype == enum_bc_type::SET_ALL_DEPTHS)
@@ -2133,6 +2210,17 @@ void CModel::compute_streamnode(CStreamnode *&sn, CStreamnode *&down_sn, std::ve
               sn->mm->ws_err = wsl_error;
               sn->mm->k_err = sn->mm->flow - sn->mm->k_total * std::sqrt(sn->mm->sf);
 
+              // flow check: velocity head jumps sharply from the downstream node (a constriction)
+              static constexpr double HV_JUMP_MAX = 0.5; // m
+              if (sn->mm->velocity_head - down_sn->mm->velocity_head > HV_JUMP_MAX) {
+                WriteWarning("Streamnode " + std::to_string(sn->nodeID) + ": velocity head is " +
+                             std::to_string(sn->mm->velocity_head - down_sn->mm->velocity_head) +
+                             " m above that of downstream node " + std::to_string(down_sn->nodeID) +
+                             " (velocity " + std::to_string(sn->mm->velocity) + " m/s). The section may be "
+                             "constricted; check its catchment and preprocessed table.",
+                             bbopt->noisy_run);
+              }
+
               // perform checks on the results
 
               // check if wsl_estimated is at the upper bound
@@ -2250,7 +2338,7 @@ void CModel::compute_streamnode(CStreamnode *&sn, CStreamnode *&down_sn, std::ve
                       sn->mm->min_elev + sn->depthdf->back()->depth, 
                       initguess, 
                       [&](double x) {
-                        auto temp_sn = std::make_unique<CStreamnode>(*sn);
+                        auto temp_sn = sn->clone();
                         return temp_sn->get_total_energy(x, down_sn->mm, bbopt);
                       });
 
@@ -2364,7 +2452,7 @@ void CModel::compute_streamnode(CStreamnode *&sn, CStreamnode *&down_sn, std::ve
                     sn->mm->min_elev + sn->depthdf->back()->depth,
                     initguess, 
                     [&](double x) {
-                      auto temp_sn = std::make_unique<CStreamnode>(*sn);
+                      auto temp_sn = sn->clone();
                       return temp_sn->get_total_energy(x, down_sn->mm, bbopt);
                     });
 
@@ -2670,8 +2758,8 @@ double CModel::solve_critical_wsl_brent(
     // Numerical derivative of total energy: dE/dH = 0 at critical depth
     auto dEdx = [&](double H) {
         const double h = 1e-4;
-        auto s1 = std::make_unique<CStreamnode>(*sn_up);
-        auto s2 = std::make_unique<CStreamnode>(*sn_up);
+        auto s1 = sn_up->clone();
+        auto s2 = sn_up->clone();
         double Eplus  = s1->get_total_energy(H + h, sn_down->mm, bbopt);
         double Eminus = s2->get_total_energy(H - h, sn_down->mm, bbopt);
         return (Eplus - Eminus) / (2.0 * h);
@@ -3039,7 +3127,7 @@ double CModel::solve_wsl_standard_step_brent(
 {
     // Signed residual R(H) = H - [WSL_dn + hv_dn + hl(H) - hv(H)]
     auto residual = [&](double H) {
-        auto temp_sn = std::make_unique<CStreamnode>(*sn_up);
+        auto temp_sn = sn_up->clone();
         return temp_sn->get_wsl_residual(H, sn_down->mm, bbopt);
     };
 

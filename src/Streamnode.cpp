@@ -128,7 +128,8 @@ CStreamnode &CStreamnode::operator=(const CStreamnode &other) {
 /// \return wsl value computed
 //
 double CStreamnode::compute_normal_depth_old(double flow, double slope, double init_wsl, COptions *bbopt) {
-  CStreamnode dupe = *this;
+  auto dupe_ptr = clone();
+  CStreamnode& dupe = *dupe_ptr;
   if (init_wsl == -99) {
     init_wsl = dupe.mm->min_elev + 1;
   }
@@ -255,7 +256,8 @@ double CStreamnode::compute_normal_depth(double flow, double slope, double init_
 
   // Residual: Manning capacity minus target flow. K(H) rises with depth, so R(H) goes from
   // about -Q at the bed to positive above normal depth: one sign change, ideal for Brent.
-  CStreamnode dupe = *this;
+  auto dupe_ptr = clone();
+  CStreamnode& dupe = *dupe_ptr;
   auto residual = [&](double H) {
     dupe.compute_profile(flow, H, bbopt);
     return dupe.mm->k_total * sqrtS - flow;

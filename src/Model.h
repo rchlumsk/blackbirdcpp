@@ -53,6 +53,7 @@ public:
   // Functions
   void create_raven_profiles();                                   // creates raven profiles for all streamnodes based on normal depth and preprocessed tables
   void hyd_compute_profile();                                     // computes hydraulic profile for all streamnodes
+  void check_conveyance_constrictions() const;                    // warns of streamnodes much narrower than their same-reach neighbours
   void calc_output_flows();                                       // calculates flows of all streamnodes based on headwater nodes steady flows and source sinks
   void calc_output_flows_secondpass();                            // calculates flows of all streamnodes in a second or subsequent iteration, once all have been initialized previously. Used in spill calculations
   double update_spill_flows();                                    // updates spill flows via sources and sinks, and returns the max change in flow

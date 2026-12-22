@@ -29,6 +29,8 @@ public:
   void compute_basic_depth_properties(double wsl, COptions *&bbopt); // computes depth properties for xsection
   void compute_basic_flow_properties(double flow, COptions *&bbopt); // computes flow properties for xsection
 
+  std::unique_ptr<CStreamnode> clone() const override { return std::make_unique<CXSection>(*this); }
+
   void pretty_print() const; // defined in StandardOutput.cpp
 };
 

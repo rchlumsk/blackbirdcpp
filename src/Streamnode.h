@@ -45,7 +45,13 @@ public:
   // Constructors and destructor
   CStreamnode();
   CStreamnode(const CStreamnode &other);
-  ~CStreamnode();
+  virtual ~CStreamnode();
+
+  // Copy of this node as its real type (CReach, CXSection), so virtual methods such as
+  // compute_basic_flow_properties still run on the copy. Never copy a node with
+  // std::make_unique<CStreamnode>(*node) or CStreamnode x = *node: that drops the
+  // derived part, and the copy's velocity, velocity head and friction slope stay zero.
+  virtual std::unique_ptr<CStreamnode> clone() const { return std::make_unique<CStreamnode>(*this); }
 
   // Copy assignment operator
   CStreamnode &operator=(const CStreamnode &other);
